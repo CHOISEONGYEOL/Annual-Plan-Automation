@@ -1,7 +1,13 @@
 // src/infra/supabase/sessionProcessor.ts
 
 import { storage } from './storage';
-import { generateClassSessions as generateClassSessionsForClass } from '../../utils/scheduleMatcher';
+import {
+  generateClassSessions as generateClassSessionsForClass,
+  getDayOfWeekName,
+  isNonClassDay,
+  recalculateSessionNumbers,
+} from '../../utils/scheduleMatcher';
+import { formatDate } from '../../utils/holidays';
 import type { ClassSchedule, SavedCalendar, ClassSession, ExamSegment } from '../../types';
 import {
   analyzeCommonPlanForSegment,
@@ -293,4 +299,159 @@ export async function applyLessonTemplateToClassSessions(params: {
   }
 
   console.log('[applyLessonTemplateToClassSessions] done');
+}
+
+// ================================================================
+// 변동 시간표 적용 (주간 Override)
+// ================================================================
+
+export interface OverrideEntry {
+  grade: number;
+  classNumber: number;
+  subject: string;
+  dayOfWeek: number; // 1=월 ... 5=금
+  period: number;
+}
+
+/**
+ * 변동 시간표(주간 Override)를 적용하는 함수.
+ *
+ * 핵심 개선:
+ * 1. content 매칭 키를 `date::period` 대신 `segment::sessionNumber`로 사용
+ *    → 날짜/교시가 바뀌어도 해당 회차의 수업 내용이 보존됨
+ * 2. saveClassSessions가 UPSERT 기반이므로 다른 과목 데이터를 건드리지 않음
+ */
+export async function applyWeeklyOverride(params: {
+  schoolId: string;
+  year: number;
+  semester: 1 | 2;
+  teacherId: string;
+  teacherName: string;
+  weekStartDate: string; // YYYY-MM-DD (월요일)
+  overrideEntries: OverrideEntry[];
+  calendar: SavedCalendar;
+}): Promise<{ preservedContent: number; lostContent: number }> {
+  const {
+    schoolId, year, semester, teacherId, teacherName,
+    weekStartDate, overrideEntries, calendar,
+  } = params;
+
+  const events = calendar.events || [];
+
+  // 1) 주간 날짜 계산 (월~금, 5일)
+  const startDate = new Date(weekStartDate + 'T00:00:00');
+  const weekDates: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const d = new Date(startDate);
+    d.setDate(startDate.getDate() + i);
+    weekDates.push(formatDate(d));
+  }
+  const weekDateSet = new Set(weekDates);
+  console.log('[applyWeeklyOverride] weekDates', weekDates);
+
+  // 2) Override entries를 grade::classNumber::subject 그룹으로 분류
+  const overrideGroups = new Map<string, OverrideEntry[]>();
+  for (const entry of overrideEntries) {
+    const key = `${entry.grade}::${entry.classNumber}::${entry.subject}`;
+    const group = overrideGroups.get(key) ?? [];
+    group.push(entry);
+    overrideGroups.set(key, group);
+  }
+
+  // 3) Override 입력이 있는 과목만 처리 대상
+  //    기존 주간 세션이 있더라도 override 입력이 없는 과목(예: 물리학)은
+  //    절대 건드리지 않음 → 데이터 격리 보장
+
+  let preservedContent = 0;
+  let lostContent = 0;
+
+  // 4) 각 학급/과목 그룹별 처리
+  for (const [groupKey, groupEntries] of overrideGroups.entries()) {
+    const [gradeStr, classStr, subject] = groupKey.split('::');
+    const grade = parseInt(gradeStr, 10);
+    const classNumber = parseInt(classStr, 10);
+
+    // 4a) 해당 학급의 전체 기존 세션 조회
+    const allSessions = await storage.getClassSessions(
+      schoolId, year, semester, teacherId, grade, classNumber, subject,
+    );
+
+    // 4b) ★ 핵심: segment::sessionNumber 기준 content 맵 구성
+    //     → 날짜/교시가 바뀌어도 회차(segment + sessionNumber)가 같으면 content 보존
+    const contentBySessionKey = new Map<string, string>();
+    for (const s of allSessions) {
+      if (s.content && s.content.trim() && s.sessionNumber != null && s.segment) {
+        const key = `${s.segment}::${s.sessionNumber}`;
+        // 같은 키가 여러 개일 수 있음(같은 날 여러 교시) → 첫 번째만 사용
+        if (!contentBySessionKey.has(key)) {
+          contentBySessionKey.set(key, s.content);
+        }
+      }
+    }
+
+    // 기존에 content가 있었던 총 개수 (주간 범위 내)
+    const existingWeekContentCount = allSessions.filter(
+      (s) => weekDateSet.has(s.date) && s.content && s.content.trim(),
+    ).length;
+
+    // 4c) 해당 주를 제외한 기존 세션 (그대로 보존)
+    const nonWeekSessions = allSessions.filter((s) => !weekDateSet.has(s.date));
+
+    // 4d) Override entries로 새 주간 세션 생성
+    const newWeekSessions: ClassSession[] = [];
+    for (const entry of groupEntries) {
+      const dateStr = weekDates[entry.dayOfWeek - 1];
+      if (!dateStr) continue;
+
+      const date = new Date(dateStr + 'T00:00:00');
+      const { isNonClass, eventName } = isNonClassDay(date, events, grade);
+      const classInfo = `${grade}${String(classNumber).padStart(2, '0')} ${subject}`;
+
+      newWeekSessions.push({
+        sessionNumber: isNonClass ? null : 0, // 회차는 아래에서 재계산
+        date: dateStr,
+        dayOfWeek: getDayOfWeekName(date.getDay()),
+        period: entry.period,
+        classInfo,
+        academicEvent: isNonClass ? eventName : '',
+        content: '', // 아래에서 session key로 매칭
+        isBeforeFirstTest: false,
+      });
+    }
+
+    // 4e) 합치기 + 회차(sessionNumber) 재계산
+    const combined = [...nonWeekSessions, ...newWeekSessions];
+    const recalculated = recalculateSessionNumbers(combined, events, grade);
+
+    // 4f) ★ 핵심: segment::sessionNumber로 기존 content 복원
+    let groupPreserved = 0;
+    for (const session of recalculated) {
+      // content가 이미 있는 행(nonWeekSessions에서 온 행)은 건드리지 않음
+      if (session.content && session.content.trim()) continue;
+
+      if (session.sessionNumber != null && session.segment) {
+        const key = `${session.segment}::${session.sessionNumber}`;
+        const preserved = contentBySessionKey.get(key);
+        if (preserved) {
+          session.content = preserved;
+          groupPreserved++;
+        }
+      }
+    }
+
+    preservedContent += groupPreserved;
+    lostContent += Math.max(0, existingWeekContentCount - groupPreserved);
+
+    // 4g) 저장 (UPSERT 기반 saveClassSessions 사용)
+    if (recalculated.length > 0) {
+      const tName = recalculated.find((s) => s.teacherName)?.teacherName || teacherName;
+      await storage.saveClassSessions(
+        schoolId, year, semester, teacherId, tName,
+        grade, classNumber, subject, recalculated,
+      );
+    }
+  }
+
+  console.log('[applyWeeklyOverride] done', { preservedContent, lostContent });
+  return { preservedContent, lostContent };
 }
