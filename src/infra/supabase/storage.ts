@@ -406,6 +406,14 @@ export const storage = {
     }
   },
 
+  /**
+   * class_sessions 저장 (Smart UPSERT 방식)
+   *
+   * 기존 Delete+Insert 대신:
+   * 1. subject 포함한 정확한 범위로 기존 세션 조회
+   * 2. 새 세션과 기존 세션을 (id → date::period) 순서로 매칭
+   * 3. 매칭된 행은 UPDATE (content 보존), 새 행은 INSERT, 사라진 행만 DELETE
+   */
   async saveClassSessions(
     schoolId: string,
     year: number,
@@ -425,46 +433,155 @@ export const storage = {
 
       const now = new Date().toISOString();
 
-      const sessionsToSave = sessions.map((session) => ({
-        school_id: schoolId,
-        year,
-        semester,
-        teacher_id: teacherId,
-        teacher_name: teacherName,
-        grade,
-        class_number: classNumber,
-        subject,
-        session_number: session.sessionNumber,
-        date: session.date,
-        day_of_week: session.dayOfWeek,
-        period: session.period,
-        class_info: session.classInfo,
-        academic_event: session.academicEvent ?? '',
-        content: session.content ?? '',
-        is_before_first_test: session.isBeforeFirstTest ?? false,
-        segment: session.segment ?? null,
-        updated_at: now,
-      }));
-
-      const { error: deleteError } = await supabase
+      // 1) 기존 세션 조회 (subject 포함 — 다른 과목 건드리지 않음)
+      const { data: existingRaw, error: fetchError } = await supabase
         .from('class_sessions')
-        .delete()
+        .select('id, date, period, content, session_number, segment')
         .eq('school_id', schoolId)
         .eq('year', year)
         .eq('semester', semester)
         .eq('teacher_id', teacherId)
         .eq('grade', grade)
-        .eq('class_number', classNumber);
+        .eq('class_number', classNumber)
+        .eq('subject', subject);
 
-      if (deleteError) {
-        console.error('Error deleting old class sessions:', deleteError);
-        throw deleteError;
+      if (fetchError) {
+        console.error('Error fetching existing class sessions:', fetchError);
+        throw fetchError;
       }
 
-      const { error } = await supabase.from('class_sessions').insert(sessionsToSave);
-      if (error) {
-        console.error('Error saving class sessions:', error);
-        throw error;
+      type ExistingRow = {
+        id: string;
+        date: string;
+        period: number;
+        content: string;
+        session_number: number | null;
+        segment: string | null;
+      };
+      const existing: ExistingRow[] = (existingRaw || []) as ExistingRow[];
+
+      // 2) 기존 세션 lookup 맵
+      const existingById = new Map<string, ExistingRow>();
+      const existingByDatePeriod = new Map<string, ExistingRow>();
+      for (const row of existing) {
+        existingById.set(row.id, row);
+        existingByDatePeriod.set(`${row.date}::${row.period}`, row);
+      }
+
+      // 3) 새 세션 ↔ 기존 세션 매칭
+      const matchedExistingIds = new Set<string>();
+      const toUpdate: any[] = [];
+      const toInsert: any[] = [];
+
+      for (const session of sessions) {
+        const row: any = {
+          school_id: schoolId,
+          year,
+          semester,
+          teacher_id: teacherId,
+          teacher_name: teacherName,
+          grade,
+          class_number: classNumber,
+          subject,
+          session_number: session.sessionNumber,
+          date: session.date,
+          day_of_week: session.dayOfWeek,
+          period: session.period,
+          class_info: session.classInfo,
+          academic_event: session.academicEvent ?? '',
+          content: session.content ?? '',
+          is_before_first_test: session.isBeforeFirstTest ?? false,
+          segment: session.segment ?? null,
+          updated_at: now,
+        };
+
+        // 매칭: id 우선 → date::period fallback
+        let matched: ExistingRow | undefined;
+        if (session.id) {
+          matched = existingById.get(session.id);
+        }
+        if (!matched) {
+          matched = existingByDatePeriod.get(`${session.date}::${session.period}`);
+        }
+
+        if (matched) {
+          matchedExistingIds.add(matched.id);
+          row.id = matched.id; // 기존 ID 유지
+          // content 보존: 새 content가 비어있고 기존에 값이 있으면 유지
+          if (!row.content && matched.content) {
+            row.content = matched.content;
+          }
+          toUpdate.push(row);
+        } else {
+          toInsert.push(row);
+        }
+      }
+
+      // ──────────────────────────────────────────────
+      // 실행 순서: UPSERT → INSERT → DELETE (안전 우선)
+      //
+      // 이유: DELETE를 먼저 하면, 이후 INSERT 실패 시 데이터가 소실됨.
+      //       UPSERT/INSERT를 먼저 수행하면, 실패해도 기존 데이터가 그대로 남아 있음.
+      //       최악의 경우 orphan이 남을 뿐(중복), 데이터 소실은 없음.
+      // ──────────────────────────────────────────────
+
+      const orphanIds = existing
+        .filter((r) => !matchedExistingIds.has(r.id))
+        .map((r) => r.id);
+
+      // 4) 매칭된 기존 행 업데이트 (upsert on id) — 가장 안전, 기존 행 덮어쓰기
+      if (toUpdate.length > 0) {
+        const BATCH = 500;
+        for (let i = 0; i < toUpdate.length; i += BATCH) {
+          const chunk = toUpdate.slice(i, i + BATCH);
+          const { error } = await supabase
+            .from('class_sessions')
+            .upsert(chunk, { onConflict: 'id' });
+          if (error) {
+            console.error('Error upserting class sessions:', error);
+            throw error;
+            // ↑ 여기서 실패해도 기존 DB 상태는 변경 전 그대로 (안전)
+          }
+        }
+      }
+
+      // 5) 새 행 삽입
+      if (toInsert.length > 0) {
+        const BATCH = 500;
+        for (let i = 0; i < toInsert.length; i += BATCH) {
+          const chunk = toInsert.slice(i, i + BATCH);
+          const { error } = await supabase
+            .from('class_sessions')
+            .insert(chunk);
+          if (error) {
+            console.error('Error inserting new class sessions:', error);
+            // UPSERT는 이미 성공했으므로, INSERT 실패 시
+            // 기존 행은 업데이트된 상태 + 새 행 일부만 들어간 상태.
+            // orphan 삭제는 아직 안 했으므로 기존 데이터는 보존됨.
+            throw error;
+          }
+        }
+      }
+
+      // 6) 사라진 세션만 삭제 (orphan) — 마지막에 실행
+      //    여기서 실패해도 UPSERT/INSERT는 이미 완료됨.
+      //    최악의 경우: 더 이상 안 쓰는 stale row가 남아 있을 뿐 (데이터 소실 없음)
+      if (orphanIds.length > 0) {
+        const BATCH = 500;
+        for (let i = 0; i < orphanIds.length; i += BATCH) {
+          const chunk = orphanIds.slice(i, i + BATCH);
+          const { error: deleteError } = await supabase
+            .from('class_sessions')
+            .delete()
+            .in('id', chunk);
+          if (deleteError) {
+            console.error(
+              'Error deleting orphan class sessions (non-fatal, stale rows may remain):',
+              deleteError,
+            );
+            // orphan 삭제 실패는 데이터 무결성에 영향 없음 — throw하지 않고 경고만
+          }
+        }
       }
     } catch (error) {
       console.error('Error in saveClassSessions:', error);
@@ -525,6 +642,126 @@ export const storage = {
     } catch (error) {
       console.error('Error in getClassSessions:', error);
       return [];
+    }
+  },
+
+  // ================================
+  // 수업 세션 추가 조회/수정 메서드
+  // ================================
+  async getClassSessionsByTeacherAndDateRange(
+    schoolId: string,
+    year: number,
+    semester: 1 | 2,
+    teacherId: string,
+    dateFrom: string,
+    dateTo: string,
+  ): Promise<ClassSession[]> {
+    try {
+      const { data, error } = await supabase
+        .from('class_sessions')
+        .select('*')
+        .eq('school_id', schoolId)
+        .eq('year', year)
+        .eq('semester', semester)
+        .eq('teacher_id', teacherId)
+        .gte('date', dateFrom)
+        .lte('date', dateTo)
+        .order('date')
+        .order('period');
+
+      if (error) {
+        console.error('Error fetching class sessions by date range:', error);
+        return [];
+      }
+      if (!data) return [];
+
+      return (data as any[]).map((s) => ({
+        id: s.id,
+        sessionNumber: s.session_number,
+        date: s.date,
+        dayOfWeek: s.day_of_week,
+        period: s.period,
+        classInfo: s.class_info,
+        academicEvent: s.academic_event ?? '',
+        content: s.content ?? '',
+        isBeforeFirstTest: s.is_before_first_test ?? false,
+        segment: (s.segment ?? undefined) as ExamSegment | undefined,
+        schoolId: s.school_id,
+        year: s.year,
+        semester: s.semester,
+        teacherId: s.teacher_id,
+        teacherName: s.teacher_name,
+        grade: s.grade,
+        classNumber: s.class_number,
+        subject: s.subject,
+      }));
+    } catch (error) {
+      console.error('Error in getClassSessionsByTeacherAndDateRange:', error);
+      return [];
+    }
+  },
+
+  async getAllClassSessionsForSchool(
+    schoolId: string,
+    year: number,
+    semester: 1 | 2,
+  ): Promise<ClassSession[]> {
+    try {
+      const { data, error } = await supabase
+        .from('class_sessions')
+        .select('*')
+        .eq('school_id', schoolId)
+        .eq('year', year)
+        .eq('semester', semester)
+        .order('date')
+        .order('period');
+
+      if (error) {
+        console.error('Error fetching all class sessions:', error);
+        return [];
+      }
+      if (!data) return [];
+
+      return (data as any[]).map((s) => ({
+        id: s.id,
+        sessionNumber: s.session_number,
+        date: s.date,
+        dayOfWeek: s.day_of_week,
+        period: s.period,
+        classInfo: s.class_info,
+        academicEvent: s.academic_event ?? '',
+        content: s.content ?? '',
+        isBeforeFirstTest: s.is_before_first_test ?? false,
+        segment: (s.segment ?? undefined) as ExamSegment | undefined,
+        schoolId: s.school_id,
+        year: s.year,
+        semester: s.semester,
+        teacherId: s.teacher_id,
+        teacherName: s.teacher_name,
+        grade: s.grade,
+        classNumber: s.class_number,
+        subject: s.subject,
+      }));
+    } catch (error) {
+      console.error('Error in getAllClassSessionsForSchool:', error);
+      return [];
+    }
+  },
+
+  async updateClassSessionContent(id: string, content: string): Promise<void> {
+    try {
+      const { error } = await supabase
+        .from('class_sessions')
+        .update({ content, updated_at: new Date().toISOString() })
+        .eq('id', id);
+
+      if (error) {
+        console.error('Error updating class session content:', error);
+        throw error;
+      }
+    } catch (error) {
+      console.error('Error in updateClassSessionContent:', error);
+      throw error;
     }
   },
 

@@ -9,7 +9,7 @@ import {
 import { formatDate } from './holidays';
 
 // 요일 이름 변환
-const getDayOfWeekName = (dayOfWeek: number): string => {
+export const getDayOfWeekName = (dayOfWeek: number): string => {
   const days = ['일요일', '월요일', '화요일', '수요일', '목요일', '금요일', '토요일'];
   return days[dayOfWeek];
 };
@@ -25,7 +25,7 @@ const isEventForGrade = (event: CalendarEvent, grade: number): boolean => {
 };
 
 // 특정 날짜가 공휴일, 시험일, 재량휴업일, 모의고사, 직접입력인지 확인 (학년 기준)
-const isNonClassDay = (
+export const isNonClassDay = (
   date: Date,
   events: CalendarEvent[],
   grade: number,
@@ -79,7 +79,7 @@ export const findTestDates = (
 };
 
 // 1차 지필 시작 날짜 찾기 (가장 빠른 날짜, "해당 학년" 기준)
-const findFirstTestStartDate = (
+export const findFirstTestStartDate = (
   events: CalendarEvent[],
   grade: number,
 ): string | null => {
@@ -91,7 +91,7 @@ const findFirstTestStartDate = (
 };
 
 // 2차 지필 시작 날짜 찾기 (가장 빠른 날짜, "해당 학년" 기준)
-const findSecondTestStartDate = (
+export const findSecondTestStartDate = (
   events: CalendarEvent[],
   grade: number,
 ): string | null => {
@@ -334,4 +334,66 @@ export const generateClassSessions = (
   });
 
   return sessions;
+};
+
+/**
+ * 전체 세션 목록의 회차(sessionNumber)와 구간(segment)을 재계산한다.
+ *
+ * - 날짜순 정렬 후, 같은 날짜 = 같은 회차 (날짜 변경 시마다 +1)
+ * - 구간은 1차/2차 지필 시작일 기준으로 결정
+ * - period === 0 이거나 (academicEvent 있고 sessionNumber === null)인 행은 건너뜀
+ *
+ * 원본 배열을 변경하지 않고, 정렬된 새 배열을 반환한다.
+ */
+export const recalculateSessionNumbers = (
+  sessions: ClassSession[],
+  events: CalendarEvent[],
+  grade: number,
+): ClassSession[] => {
+  const firstTestStart = findFirstTestStartDate(events, grade);
+  const secondTestStart = findSecondTestStartDate(events, grade);
+
+  const sorted = sessions.map((s) => ({ ...s })).sort((a, b) =>
+    a.date !== b.date ? a.date.localeCompare(b.date) : a.period - b.period,
+  );
+
+  let countBefore = 0;
+  let countBetween = 0;
+  let countAfter = 0;
+  const lastDate = { before_first: '', between_first_second: '', after_second: '' };
+
+  for (const session of sorted) {
+    // 이벤트 전용 행(period 0) 또는 학사일정 행은 건너뜀
+    if (session.period === 0 || (session.academicEvent && session.sessionNumber === null)) {
+      continue;
+    }
+
+    let segment: ExamSegment;
+    if (firstTestStart && session.date < firstTestStart) {
+      segment = 'before_first';
+    } else if (firstTestStart && secondTestStart && session.date >= firstTestStart && session.date < secondTestStart) {
+      segment = 'between_first_second';
+    } else if (secondTestStart && session.date >= secondTestStart) {
+      segment = 'after_second';
+    } else if (firstTestStart && !secondTestStart && session.date >= firstTestStart) {
+      segment = 'between_first_second';
+    } else {
+      segment = 'before_first';
+    }
+
+    if (segment === 'before_first') {
+      if (lastDate.before_first !== session.date) { countBefore++; lastDate.before_first = session.date; }
+      session.sessionNumber = countBefore;
+    } else if (segment === 'between_first_second') {
+      if (lastDate.between_first_second !== session.date) { countBetween++; lastDate.between_first_second = session.date; }
+      session.sessionNumber = countBetween;
+    } else {
+      if (lastDate.after_second !== session.date) { countAfter++; lastDate.after_second = session.date; }
+      session.sessionNumber = countAfter;
+    }
+
+    session.segment = segment;
+  }
+
+  return sorted;
 };
